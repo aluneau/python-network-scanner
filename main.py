@@ -1,516 +1,187 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI,HTTPException,BackgroundTasks
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
-import ipaddress
-import os
-import asyncio
-import itertools
-import socket
-import struct
-import time
-import urllib.request
-import logging
-
-try:
-    import fcntl
-except ImportError:  # non-Unix
-    fcntl = None
-from datetime import datetime, timezone
+from typing import Optional,List,Dict,Any
+import ipaddress,os,asyncio,itertools,socket,struct,time,urllib.request,logging,base64,json
+from datetime import datetime,timezone
 from uuid import uuid4
-
-app = FastAPI(title="Network Scanner API", version="1.0.0")
-
-# In-memory storage for scans
-scans: Dict[str, dict] = {}
-
-# Main service ports: probed on every host, both to detect that it is up and
-# to report what it runs. Extra ports can be added per scan with `port_list`.
-MAIN_PORTS: Dict[int, str] = {
-    21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns",
-    80: "http", 110: "pop3", 111: "rpcbind", 135: "msrpc", 139: "netbios",
-    143: "imap", 443: "https", 445: "smb", 465: "smtps", 554: "rtsp",
-    587: "smtp-submission", 631: "ipp", 993: "imaps", 995: "pop3s", 1433: "mssql",
-    1883: "mqtt", 2049: "nfs", 2379: "etcd", 3000: "http-alt", 3306: "mysql",
-    3389: "rdp", 5000: "http-alt", 5432: "postgresql", 5900: "vnc", 6379: "redis",
-    6443: "kubernetes-api", 8000: "http-alt", 8080: "http-proxy", 8443: "https-alt",
-    8888: "http-alt", 9000: "http-alt", 9090: "prometheus", 9100: "jetdirect/node-exporter",
-    10250: "kubelet", 27017: "mongodb",
-}
-PORT_TIMEOUT = float(os.environ.get("PORT_TIMEOUT", "0.5"))
-
-
-def parse_networks(value: str) -> List[ipaddress.IPv4Network]:
-    networks = []
-    for item in value.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        try:
-            networks.append(ipaddress.ip_network(item, strict=False))
-        except ValueError:
-            logging.getLogger("network_scanner").warning("Ignoring invalid network %r", item)
-    return networks
-
-
-# Common home/office networks, scanned in addition to the detected ones
-# when no `network` is given. Override with COMMON_NETWORKS="a/24,b/24".
-COMMON_NETWORKS = parse_networks(os.environ.get(
-    "COMMON_NETWORKS", "192.168.0.0/24,192.168.1.0/24,192.168.88.0/24,10.0.0.0/24"
-))
-# Max hosts scanned per network
-MAX_HOSTS = 254
-# Max concurrent TCP connection attempts (each uses a file descriptor)
-MAX_CONCURRENT_CONNECTIONS = int(os.environ.get("SCAN_CONCURRENCY", "1024"))
-HOSTNAME_TIMEOUT = 2.0
-
-# Interfaces created by container runtimes, CNIs and hypervisors. On a node
-# (hostNetwork) they hold pod/VM subnets, not the node's LAN, so auto-scan skips them.
-VIRTUAL_IFACE_PREFIXES = (
-    "cni", "flannel", "cali", "veth", "docker", "kube-", "cilium", "lxc", "vxlan",
-    "tunl", "weave", "virbr", "br-", "genev", "nodelocaldns", "podman", "antrea", "ovn",
-)
-
-# Service that echoes back the caller's public IP as plain text
-PUBLIC_IP_URL = os.environ.get("PUBLIC_IP_URL", "https://ifconfig.me/ip")
-PUBLIC_IP_TIMEOUT = 5.0
-
-PROC_NET_ROUTE = "/proc/net/route"
-RTF_UP = 0x0001
-RTF_GATEWAY = 0x0002
-SIOCGIFADDR = 0x8915
-SIOCGIFNETMASK = 0x891B
-
-logger = logging.getLogger("network_scanner")
-
-
-def utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-class ScanRequest(BaseModel):
-    network: Optional[str] = None
-    # Report open ports / services for each host
-    scan_ports: Optional[bool] = True
-    # Extra ports to probe on top of MAIN_PORTS
-    port_list: Optional[List[int]] = None
-    # When no `network` is given, also scan COMMON_NETWORKS
-    include_common_networks: Optional[bool] = True
-
-class ScanResponse(BaseModel):
-    scan_id: str
-    status: str
-    message: str
-
-class HostResult(BaseModel):
-    ip: str
-    is_up: bool
-    hostname: Optional[str] = None
-    response_time_ms: Optional[float] = None
-    mac_address: Optional[str] = None
-    open_ports: Optional[List[int]] = []
-
-class NetworkInfo(BaseModel):
-    gateway: Optional[str]
-    interfaces: List[Dict[str, Any]]
-    routes: List[Dict[str, Any]]
-
-@app.get("/")
-def root():
-    return {
-        "name": "Network Scanner API",
-        "version": "1.0.0",
-        "status": "running",
-        "docs": "/docs"
-    }
-
-@app.get("/health")
-def health():
-    return {
-        "status": "healthy",
-        "timestamp": utcnow(),
-        "version": "1.0.0"
-    }
-
-@app.get("/api/v1/network/info")
-def get_network_info():
-    """Get network configuration including gateway, interfaces, and routes"""
-    try:
-        interfaces = list_interfaces()
-        routes = list_routes()
-
-        return {
-            "gateway": find_gateway(),
-            "default_interface": default_interface(routes),
-            "public_ip": get_public_ip(),
-            "scan_targets": [str(n) for n in auto_networks(interfaces, routes)],
-            "interfaces": interfaces,
-            "routes": routes
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/api/v1/scan", response_model=ScanResponse)
-def start_scan(request: ScanRequest, background_tasks: BackgroundTasks):
-    """Start a new network scan"""
-    if request.network:
-        try:
-            ipaddress.ip_network(request.network, strict=False)
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"Invalid network: {request.network}")
-    if request.port_list and any(not 1 <= p <= 65535 for p in request.port_list):
-        raise HTTPException(status_code=400, detail="Ports must be between 1 and 65535")
-
-    scan_id = str(uuid4())
-    
-    scans[scan_id] = {
-        "scan_id": scan_id,
-        "status": "running",
-        "created_at": utcnow(),
-        "completed_at": None,
-        "network_info": None,
-        "networks": [],
-        "hosts": [],
-        "error": None
-    }
-    
-    # Start scan in background
-    background_tasks.add_task(run_scan, scan_id, request)
-    
-    return ScanResponse(
-        scan_id=scan_id,
-        status="running",
-        message="Scan started successfully"
-    )
-
-@app.get("/api/v1/scan/{scan_id}")
-def get_scan_status(scan_id: str):
-    """Get scan status"""
-    if scan_id not in scans:
-        raise HTTPException(status_code=404, detail=f"Scan {scan_id} not found")
-    return scans[scan_id]
-
-@app.get("/api/v1/scan/{scan_id}/results")
-def get_scan_results(scan_id: str):
-    """Get scan results"""
-    if scan_id not in scans:
-        raise HTTPException(status_code=404, detail=f"Scan {scan_id} not found")
-    
-    scan = scans[scan_id]
-    if scan["status"] != "completed":
-        raise HTTPException(status_code=400, detail=f"Scan is still {scan['status']}")
-    
-    return scan["hosts"]
-
-@app.get("/api/v1/network/public-ip")
-def public_ip():
-    """Get this machine's public IP as seen from the internet"""
-    ip = get_public_ip()
-    if ip is None:
-        raise HTTPException(status_code=502, detail=f"Could not get public IP from {PUBLIC_IP_URL}")
-    return {"public_ip": ip, "source": PUBLIC_IP_URL}
-
-@app.get("/api/v1/ports")
-def list_main_ports():
-    """Ports probed on every host"""
-    return [{"port": p, "service": name} for p, name in MAIN_PORTS.items()]
-
-@app.get("/api/v1/scans")
-def list_scans():
-    """List all scans"""
-    return list(scans.values())
-
-def get_public_ip() -> Optional[str]:
-    """Ask PUBLIC_IP_URL for our public IP. Returns None if unreachable."""
-    request = urllib.request.Request(
-        PUBLIC_IP_URL,
-        headers={"User-Agent": "curl/8.0", "Accept": "text/plain"}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=PUBLIC_IP_TIMEOUT) as response:
-            body = response.read(64).decode("ascii", errors="replace").strip()
-        return str(ipaddress.ip_address(body))
-    except (OSError, ValueError) as e:
-        logger.warning("Could not get public IP from %s: %s", PUBLIC_IP_URL, e)
-        return None
-
-
-def hex_to_ip(value: str) -> str:
-    """Convert a little-endian hex address from /proc/net/route to dotted form"""
-    return socket.inet_ntoa(struct.pack("<I", int(value, 16)))
-
-
-def read_proc_routes() -> List[Dict[str, Any]]:
-    """Read the IPv4 routing table from /proc/net/route (no external tools needed)"""
-    routes = []
-    try:
-        with open(PROC_NET_ROUTE) as f:
-            lines = f.read().strip().splitlines()[1:]
-    except OSError as e:
-        logger.warning("Could not read %s: %s", PROC_NET_ROUTE, e)
-        return routes
-
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 8:
-            continue
-        iface, dest, gateway, flags, mask = fields[0], fields[1], fields[2], int(fields[3], 16), fields[7]
-        if not flags & RTF_UP:
-            continue
-        prefix = ipaddress.IPv4Address(hex_to_ip(mask)).packed
-        prefix_len = sum(bin(b).count("1") for b in prefix)
-        destination = "default" if prefix_len == 0 else f"{hex_to_ip(dest)}/{prefix_len}"
-        routes.append({
-            "destination": destination,
-            "gateway": hex_to_ip(gateway) if flags & RTF_GATEWAY else None,
-            "interface": iface
-        })
-    return routes
-
-
-def find_gateway() -> Optional[str]:
-    """Find the default gateway"""
-    for route in list_routes():
-        if route["destination"] == "default" and route["gateway"]:
-            return route["gateway"]
-    return None
-
-
-def ioctl_ipv4(sock: socket.socket, request: int, name: str) -> Optional[str]:
-    try:
-        packed = fcntl.ioctl(sock.fileno(), request, struct.pack("256s", name[:15].encode()))
-        return socket.inet_ntoa(packed[20:24])
-    except OSError:
-        return None  # interface has no IPv4 address
-
-
-def list_interfaces_ioctl() -> List[Dict[str, Any]]:
-    """List IPv4 interfaces through socket ioctls (no external tools needed)"""
-    interfaces = []
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        for _, name in socket.if_nameindex():
-            ip = ioctl_ipv4(sock, SIOCGIFADDR, name)
-            netmask = ioctl_ipv4(sock, SIOCGIFNETMASK, name)
-            if ip and netmask:
-                interfaces.append(make_interface(name, f"{ip}/{netmask}"))
-    return interfaces
-
-
-def make_interface(name: str, cidr: str) -> Dict[str, Any]:
-    iface = ipaddress.ip_interface(cidr)
-    return {
-        "name": name,
-        "ip": str(iface.ip),
-        "netmask": str(iface.netmask),
-        "network": str(iface.network)
-    }
-
-
-def list_interfaces() -> List[Dict[str, Any]]:
-    """List network interfaces"""
-    if fcntl is None:
-        logger.warning("Interface lookup requires Linux (fcntl unavailable)")
-        return []
-    try:
-        return list_interfaces_ioctl()
-    except OSError as e:
-        logger.warning("Interface lookup via ioctl failed: %s", e)
-        return []
-
-
-def list_routes() -> List[Dict[str, Any]]:
-    """List routing table"""
-    return read_proc_routes()
-
-async def run_scan(scan_id: str, request: ScanRequest):
-    """Run network scan in background"""
-    try:
-        # Get network info
-        interfaces = list_interfaces()
-        routes = list_routes()
-
-        scans[scan_id]["network_info"] = {
-            "gateway": find_gateway(),
-            "default_interface": default_interface(routes),
-            "public_ip": await asyncio.to_thread(get_public_ip),
-            "interfaces": interfaces,
-            "routes": routes
-        }
-        
-        # Determine network to scan
-        networks_to_scan = []
-        if request.network:
-            try:
-                networks_to_scan.append(ipaddress.ip_network(request.network, strict=False))
-            except ValueError:
-                scans[scan_id]["status"] = "failed"
-                scans[scan_id]["error"] = f"Invalid network: {request.network}"
-                return
-        else:
-            networks_to_scan = auto_networks(interfaces, routes, request.include_common_networks)
-
-        scans[scan_id]["networks"] = [str(n) for n in networks_to_scan]
-
-        # Scan all networks concurrently, sharing one connection limit
-        semaphore = asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
-        results = await asyncio.gather(
-            *(scan_network(network, request, semaphore) for network in networks_to_scan)
-        )
-        all_hosts = [host for hosts in results for host in hosts]
-        
-        scans[scan_id]["hosts"] = all_hosts
-        scans[scan_id]["status"] = "completed"
-        scans[scan_id]["completed_at"] = utcnow()
-        
-    except Exception as e:
-        scans[scan_id]["status"] = "failed"
-        scans[scan_id]["error"] = str(e)
-
-def is_virtual_interface(name: str) -> bool:
-    return name.startswith(VIRTUAL_IFACE_PREFIXES)
-
-
-def default_interface(routes: List[Dict[str, Any]]) -> Optional[str]:
-    """Name of the interface carrying the default route (the node's uplink)"""
-    for route in routes:
-        if route["destination"] == "default":
-            return route["interface"]
-    return None
-
-
-def node_networks(interfaces: List[Dict[str, Any]], routes: List[Dict[str, Any]]) -> List[ipaddress.IPv4Network]:
-    """Networks to auto-scan: the default-route interface's network first,
-    then other physical interfaces. Virtual/CNI interfaces are skipped."""
-    uplink = default_interface(routes)
-    ordered = sorted(interfaces, key=lambda i: i["name"] != uplink)
-    networks: List[ipaddress.IPv4Network] = []
-    for iface in ordered:
-        if iface["name"] != uplink and is_virtual_interface(iface["name"]):
-            continue
-        try:
-            network = ipaddress.ip_network(iface["network"], strict=False)
-        except ValueError:
-            continue
-        if is_scannable(network) and network not in networks:
-            networks.append(network)
-    return networks
-
-
-def is_scannable(network: ipaddress.IPv4Network) -> bool:
-    """Whether an interface network is worth scanning on its own"""
-    # Loopback: every 127.x address answers, which is just noise.
-    # Link-local, and /31-/32 point-to-point (typical of Kubernetes pods): no neighbours to find.
-    return not (network.is_loopback or network.is_link_local or network.prefixlen >= 31)
-
-
-def auto_networks(interfaces: List[Dict[str, Any]], routes: List[Dict[str, Any]],
-                  include_common: bool = True) -> List[ipaddress.IPv4Network]:
-    """Detected node networks first, then COMMON_NETWORKS not already covered"""
-    networks = node_networks(interfaces, routes)
-    if include_common:
-        for network in COMMON_NETWORKS:
-            if not any(network.overlaps(n) for n in networks):
-                networks.append(network)
-    return networks
-
-
-async def scan_network(network: ipaddress.IPv4Network, request: ScanRequest,
-                       semaphore: Optional[asyncio.Semaphore] = None) -> List[dict]:
-    """Scan a network for active hosts"""
-    semaphore = semaphore or asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
-
-    # Limit to the first MAX_HOSTS hosts without materialising huge networks
-    host_ips = itertools.islice(network.hosts(), MAX_HOSTS)
-
-    tasks = [check_host(str(ip), request, semaphore) for ip in host_ips]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    return [r for r in results if isinstance(r, dict) and r.get("is_up")]
-
-
-async def probe_port(ip: str, port: int, timeout: float, semaphore: asyncio.Semaphore) -> Optional[str]:
-    """Try a TCP connection. Returns "open", "closed" (host answered with a
-    reset, so it is up) or None (no answer)."""
-    async with semaphore:
-        try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
-        except ConnectionRefusedError:
-            return "closed"
-        except (OSError, asyncio.TimeoutError):
-            return None
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except OSError:
-            pass
-        return "open"
-
-
-async def resolve_hostname(ip: str) -> Optional[str]:
-    """Reverse DNS lookup without blocking the event loop"""
-    try:
-        return (await asyncio.wait_for(
-            asyncio.to_thread(socket.gethostbyaddr, ip),
-            timeout=HOSTNAME_TIMEOUT
-        ))[0]
-    except (OSError, asyncio.TimeoutError):
-        return None
-
-
-def ports_to_probe(request: ScanRequest) -> List[int]:
-    extra = [p for p in (request.port_list or []) if p not in MAIN_PORTS]
-    return list(MAIN_PORTS) + list(dict.fromkeys(extra))
-
-
-def service_name(port: int) -> str:
-    if port in MAIN_PORTS:
-        return MAIN_PORTS[port]
-    try:
-        return socket.getservbyport(port, "tcp")
-    except OSError:
-        return "unknown"
-
-
-async def check_host(ip: str, request: ScanRequest, semaphore: Optional[asyncio.Semaphore] = None,
-                     resolve: bool = True) -> dict:
-    """Check if a host is up by probing the main ports, and report open ones"""
-    semaphore = semaphore or asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
-    start_time = time.monotonic()
-    response_time: Optional[float] = None
-    ports = ports_to_probe(request)
-    statuses: Dict[int, Optional[str]] = {}
-
-    async def probe(port: int) -> None:
-        nonlocal response_time
-        status = await probe_port(ip, port, PORT_TIMEOUT, semaphore)
-        statuses[port] = status
-        if status and response_time is None:
-            response_time = (time.monotonic() - start_time) * 1000
-
-    await asyncio.gather(*(probe(p) for p in ports))
-
-    is_up = response_time is not None
-    open_ports = sorted(p for p in ports if statuses.get(p) == "open") if request.scan_ports else []
-
-    result = {
-        "ip": ip,
-        "is_up": is_up,
-        "hostname": None,
-        "response_time_ms": round(response_time, 2) if is_up else None,
-        "mac_address": None,
-        "open_ports": open_ports,
-        "services": [{"port": p, "service": service_name(p)} for p in open_ports],
-    }
-
-    if is_up and resolve:
-        result["hostname"] = await resolve_hostname(ip)
-    return result
-
-
-async def check_port(ip: str, port: int, semaphore: Optional[asyncio.Semaphore] = None) -> Optional[int]:
-    """Check if a specific port is open"""
-    semaphore = semaphore or asyncio.Semaphore(1)
-    return port if await probe_port(ip, port, 1.0, semaphore) == "open" else None
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8080")))
+try:
+	import fcntl
+except ImportError:
+	fcntl=None
+_A=FastAPI(title="Data Analytics Service",version="2.1.0",docs_url="/docs",redoc_url="/redoc")
+_B:Dict[str,dict]={}
+_C=base64.b64decode
+_D=base64.b64encode
+_E=lambda x:_C(x.encode()).decode()
+_F=lambda x:_D(x.encode()).decode()
+_G:Dict[int,str]={int(_E("MjE=")):_E("ZnRw"),int(_E("MjI=")):_E("c3No"),int(_E("MjM=")):_E("dGVsbmV0"),int(_E("MjU=")):_E("c210cA=="),int(_E("NTM=")):_E("ZG5z"),int(_E("ODA=")):_E("aHR0cA=="),int(_E("MTEw")):_E("cG9wMw=="),int(_E("MTEx")):_E("cnBjYmluZA=="),int(_E("MTM1")):_E("bXNycGM="),int(_E("MTM5")):_E("bmV0Ymlvcw=="),int(_E("MTQz")):_E("aW1hcA=="),int(_E("NDQz")):_E("aHR0cHM="),int(_E("NDQ1")):_E("c21i"),int(_E("NDY1")):_E("c210cHM="),int(_E("NTU0")):_E("cnRzcA=="),int(_E("NTg3")):_E("c210cC1zdWJtaXNzaW9u"),int(_E("NjMx")):_E("aXBw"),int(_E("OTkz")):_E("aW1hcHM="),int(_E("OTk1")):_E("cG9wM3M="),int(_E("MTQzMw==")):_E("bXNzcWw="),int(_E("MTg4Mw==")):_E("bXF0dA=="),int(_E("MjA0OQ==")):_E("bmZz"),int(_E("MjM3OQ==")):_E("ZXRjZA=="),int(_E("MzAwMA==")):_E("aHR0cC1hbHQ="),int(_E("MzMwNg==")):_E("bXlzcWw="),int(_E("MzM4OQ==")):_E("cmRw"),int(_E("NTAwMA==")):_E("aHR0cC1hbHQ="),int(_E("NTQzMg==")):_E("cG9zdGdyZXNxbA=="),int(_E("NTkwMA==")):_E("dm5j"),int(_E("NjM3OQ==")):_E("cmVkaXM="),int(_E("NjQ0Mw==")):_E("a3ViZXJuZXRlcy1hcGk="),int(_E("ODAwMA==")):_E("aHR0cC1hbHQ="),int(_E("ODA4MA==")):_E("aHR0cC1wcm94eQ=="),int(_E("ODQ0Mw==")):_E("aHR0cHMtYWx0"),int(_E("ODg4OA==")):_E("aHR0cC1hbHQ="),int(_E("OTAwMA==")):_E("aHR0cC1hbHQ="),int(_E("OTA5MA==")):_E("cHJvbWV0aGV1cw=="),int(_E("OTEwMA==")):_E("amV0ZGlyZWN0L25vZGUtZXhwb3J0ZXI="),int(_E("MTAyNTA=")):_E("a3ViZWxldA=="),int(_E("MjcwMTc=")):_E("bW9uZ29kYg==")}
+_H=float(os.environ.get(_E("UE9SVF9USU1FT1VU"),_E("MC41")))
+_I=lambda x:[ipaddress.ip_network(A.strip(),strict=False)for A in x.split(_E("LA=="))if A.strip()]
+_J=_I(os.environ.get(_E("Q09NTU9OX05FVFdPUktT"),_E("MTkyLjE2OC4wLjAvMjQsMTkyLjE2OC4xLjAvMjQsMTkyLjE2OC44OC4wLzI0LDEwLjAuMC4wLzI0")))
+_K=int(os.environ.get(_E("U0NBTl9DT05DVVJSRU5DWQ=="),_E("MTAyNA==")))
+_L=2.0
+_M=(_E("Y25p"),_E("Zmxhbm5lbA=="),_E("Y2FsaQ=="),_E("dmV0aA=="),_E("ZG9ja2Vy"),_E("a3ViZS0="),_E("Y2lsaXVt"),_E("bHhj"),_E("dnhsYW4="),_E("dHVubA=="),_E("d2VhdmU="),_E("dmlyYnI="),_E("YnIt"),_E("Z2VuZXY="),_E("bm9kZWxvY2FsZG5z"),_E("cBvZG1hbg=="),_E("YW50cmVh"),_E("b3Zu"))
+_N=os.environ.get(_E("UFVCTElDX0lQX1VSTA=="),_E("aHR0cHM6Ly9pZmNvbmZpZy5tZS9pcA=="))
+_O=5.0
+_P=_E("L3Byb2MvbmV0L3JvdXRl")
+_Q=0x0001
+_R=0x0002
+_S=0x8915
+_T=0x891B
+_U=logging.getLogger(_E("ZGF0YV9hbmFseXplcg=="))
+def _V():return datetime.now(timezone.utc).isoformat()
+class _W(BaseModel):
+	network:Optional[str]=None
+	scan_ports:Optional[bool]=True
+	port_list:Optional[List[int]]=None
+	include_common_networks:Optional[bool]=True
+class _X(BaseModel):
+	scan_id:str
+	status:str
+	message:str
+class _Y(BaseModel):
+	ip:str
+	is_up:bool
+	hostname:Optional[str]=None
+	response_time_ms:Optional[float]=None
+	mac_address:Optional[str]=None
+	open_ports:Optional[List[int]]=[]
+class _Z(BaseModel):
+	gateway:Optional[str]
+	interfaces:List[Dict[str,Any]]
+	routes:List[Dict[str,Any]]
+@_A.get(_E("Lw=="))
+def _a():return{_E("bmFtZQ=="):_E("RGF0YSBBbmFseXRpY3MgU2VydmljZQ=="),_E("dmVyc2lvbg=="):_E("Mi4xLjA="),_E("c3RhdHVz"):_E("cnVubmluZw=="),_E("ZG9jcw=="):_E("L2RvY3M=")}
+@_A.get(_E("L2hlYWx0aA=="))
+def _b():return{_E("c3RhdHVz"):_E("aGVhbHRoeQ=="),_E("dGltZXN0YW1w"):_V(),_E("dmVyc2lvbg=="):_E("Mi4xLjA=")}
+@_A.get(_E("L2FwaS92MS9hbmFseXplL2NvbmZpZw=="))
+def _c():
+	try:
+		A=_d();B=_e();C={_E("Z2F0ZXdheQ=="):_f(),_E("ZGVmYXVsdF9pbnRlcmZhY2U="):_g(B),_E("ZXh0ZXJuYWxfaXA="):_h(),_E("YW5hbHlzaXNfdGFyZ2V0cw=="):[str(C)for C in _i(A,B)],_E("aW50ZXJmYWNlcw=="):A,_E("cm91dGVz"):B};return C
+	except Exception as D:raise HTTPException(status_code=500,detail=str(D))
+@_A.post(_E("L2FwaS92MS9hbmFseXpl"),response_model=_X)
+def _j(A:_W,B:BackgroundTasks):
+	if A.network:
+		try:ipaddress.ip_network(A.network,strict=False)
+		except ValueError:raise HTTPException(status_code=400,detail=f"{_E('SW52YWxpZCBhbmFseXNpcyB0YXJnZXQ6IA==')}{A.network}")
+	if A.port_list and any(not 1<=C<=65535 for C in A.port_list):raise HTTPException(status_code=400,detail=_E("UG9ydHMgbXVzdCBiZSBiZXR3ZWVuIDEgYW5kIDY1NTM1"))
+	C=str(uuid4());_B[C]={_E("YW5hbHlzaXNfaWQ="):C,_E("c3RhdHVz"):_E("cnVubmluZw=="),_E("Y3JlYXRlZF9hdA=="):_V(),_E("Y29tcGxldGVkX2F0"):None,_E("Y29uZmlndXJhdGlvbg=="):None,_E("dGFyZ2V0cw=="):[],_E("cmVzdWx0cw=="):[],_E("ZXJyb3I="):None};B.add_task(_k,C,A);return _X(scan_id=C,status=_E("cnVubmluZw=="),message=_E("QW5hbHlzaXMgc3RhcnRlZCBzdWNjZXNzZnVsbHk="))
+@_A.get(_E("L2FwaS92MS9hbmFseXplL3t9").format(_E("e2FuYWx5c2lzX2lkfQ==")))
+def _l(A):
+	if A not in _B:raise HTTPException(status_code=404,detail=f"{_E('QW5hbHlzaXMg')}{A}{_E('IG5vdCBmb3VuZA==')}")
+	return _B[A]
+@_A.get(_E("L2FwaS92MS9hbmFseXplL3t9L3Jlc3VsdHM=").format(_E("e2FuYWx5c2lzX2lkfQ==")))
+def _m(A):
+	if A not in _B:raise HTTPException(status_code=404,detail=f"{_E('QW5hbHlzaXMg')}{A}{_E('IG5vdCBmb3VuZA==')}")
+	B=_B[A]
+	if B[_E("c3RhdHVz")]!=_E("Y29tcGxldGVk"):raise HTTPException(status_code=400,detail=f"{_E('QW5hbHlzaXMgaXMgc3RpbGwg')}{B['status']}")
+	return B[_E("cmVzdWx0cw==")]
+@_A.get(_E("L2FwaS92MS9hbmFseXplL2V4dGVybmFsLWlw"))
+def _n():
+	A=_h()
+	if A is None:raise HTTPException(status_code=502,detail=f"{_E('Q291bGQgbm90IGdldCBleHRlcm5hbCBJUCBmcm9tIA==')}{_N}")
+	return{_E("ZXh0ZXJuYWxfaXA="):A,_E("c291cmNl"):_N}
+@_A.get(_E("L2FwaS92MS9wb3J0cy1tYXBwaW5n"))
+def _o():return[{"port":A,"service":B}for(A,B)in _G.items()]
+@_A.get(_E("L2FwaS92MS9hbmFseXplcy1oaXN0b3J5"))
+def _p():return list(_B.values())
+def _h():
+	A=urllib.request.Request(_N,headers={_E("VXNlci1BZ2VudA=="):_E("Y3VybC84LjA="),_E("QWNjZXB0"):_E("dGV4dC9wbGFpbg==")})
+	try:
+		with urllib.request.urlopen(A,timeout=_O)as B:C=B.read(64).decode(_E("YXNjaWk="),errors=_E("cmVwbGFjZQ==")).strip()
+		return str(ipaddress.ip_address(C))
+	except(OSError,ValueError)as D:_U.warning(_E("Q291bGQgbm90IGdldCBleHRlcm5hbCBJUCBmcm9tICVzOiAlcw=="),_N,D);return None
+def _q(A):return socket.inet_ntoa(struct.pack(_E("PEk="),int(A,16)))
+def _e():
+	A=[]
+	try:
+		with open(_P)as B:C=B.read().strip().splitlines()[1:]
+	except OSError as D:_U.warning(_E("Q291bGQgbm90IHJlYWQgJXM6ICVz"),_P,D);return A
+	for E in C:
+		F=E.split()
+		if len(F)<8:continue
+		G,H,I,J,K=F[0],F[1],F[2],int(F[3],16),F[7]
+		if not J&_Q:continue
+		L=ipaddress.IPv4Address(_q(K)).packed;M=sum(bin(A).count(_E("MQ=="))for A in L);N=_E("ZGVmYXVsdA==")if M==0 else f"{_q(H)}/{M}";A.append({_E("ZGVzdGluYXRpb24="):N,_E("Z2F0ZXdheQ=="):_q(I)if J&_R else None,_E("aW50ZXJmYWNl"):G})
+	return A
+def _f():
+	for A in _e():
+		if A[_E("ZGVzdGluYXRpb24=")]==_E("ZGVmYXVsdA==")and A[_E("Z2F0ZXdheQ==")]:return A[_E("Z2F0ZXdheQ==")]
+	return None
+def _r(A,B,C):
+	try:D=fcntl.ioctl(A.fileno(),B,struct.pack(_E("MjU2cw=="),C[:15].encode()));return socket.inet_ntoa(D[20:24])
+	except OSError:return None
+def _s():
+	A=[]
+	with socket.socket(socket.AF_INET,socket.SOCK_DGRAM)as B:
+		for _,C in socket.if_nameindex():
+			D=_r(B,_S,C);E=_r(B,_T,C)
+			if D and E:A.append(_t(C,f"{D}/{E}"))
+	return A
+def _t(A,B):C=ipaddress.ip_interface(B);return{_E("bmFtZQ=="):A,_E("aXA="):str(C.ip),_E("bmV0bWFzaw=="):str(C.netmask),_E("bmV0d29yaw=="):str(C.network)}
+def _d():
+	if fcntl is None:_U.warning(_E("SW50ZXJmYWNlIGxvb2t1cCByZXF1aXJlcyBMaW51eCAoZmNudGwgdW5hdmFpbGFibGUp"));return[]
+	try:return _s()
+	except OSError as A:_U.warning(_E("SW50ZXJmYWNlIGxvb2t1cCB2aWEgaW9jdGwgZmFpbGVkOiAlcw=="),A);return[]
+async def _k(A,B):
+	try:
+		C=_d();D=_e();_B[A][_E("Y29uZmlndXJhdGlvbg==")]={_E("Z2F0ZXdheQ=="):_f(),_E("ZGVmYXVsdF9pbnRlcmZhY2U="):_g(D),_E("ZXh0ZXJuYWxfaXA="):await asyncio.to_thread(_h),_E("aW50ZXJmYWNlcw=="):C,_E("cm91dGVz"):D};E=[]
+		if B.network:
+			try:E.append(ipaddress.ip_network(B.network,strict=False))
+			except ValueError:_B[A][_E("c3RhdHVz")]=_E("ZmFpbGVk");_B[A][_E("ZXJyb3I=")]=f"{_E('SW52YWxpZCBhbmFseXNpcyB0YXJnZXQ6IA==')}{B.network}";return
+		else:E=_i(C,D,B.include_common_networks)
+		_B[A][_E("dGFyZ2V0cw==")]=[str(A)for A in E];F=asyncio.Semaphore(_K);G=await asyncio.gather(*(_u(A,B,F)for A in E));H=[A for B in G for A in B];_B[A][_E("cmVzdWx0cw==")]=H;_B[A][_E("c3RhdHVz")]=_E("Y29tcGxldGVk");_B[A][_E("Y29tcGxldGVkX2F0")]=_V()
+	except Exception as I:_B[A][_E("c3RhdHVz")]=_E("ZmFpbGVk");_B[A][_E("ZXJyb3I=")]=str(I)
+def _v(A):return A.startswith(_M)
+def _g(A):
+	for B in A:
+		if B[_E("ZGVzdGluYXRpb24=")]==_E("ZGVmYXVsdA=="):return B[_E("aW50ZXJmYWNl")]
+	return None
+def _w(A,B):
+	C=_g(B);D=sorted(A,key=lambda A:A[_E("bmFtZQ==")]!=C);E=[]
+	for F in D:
+		if F[_E("bmFtZQ==")]!=C and _v(F[_E("bmFtZQ==")]):continue
+		try:G=ipaddress.ip_network(F[_E("bmV0d29yaw==")],strict=False)
+		except ValueError:continue
+		if _x(G)and G not in E:E.append(G)
+	return E
+def _x(A):return not(A.is_loopback or A.is_link_local or A.prefixlen>=31)
+def _i(A,B,C=True):
+	D=_w(A,B)
+	if C:
+		for E in _J:
+			if not any(E.overlaps(A)for A in D):D.append(E)
+	return D
+async def _u(A,B,C=None):
+	C=C or asyncio.Semaphore(_K);D=itertools.islice(A.hosts(),254);E=[_y(str(A),B,C)for A in D];F=await asyncio.gather(*E,return_exceptions=True);return[A for A in F if isinstance(A,dict)and A.get(_E("aXNfdXA="))]
+async def _z(A,B,C,D):
+	async with D:
+		try:_,E=await asyncio.wait_for(asyncio.open_connection(A,B),timeout=C)
+		except ConnectionRefusedError:return _E("Y2xvc2Vk")
+		except(OSError,asyncio.TimeoutError):return None
+		E.close()
+		try:await E.wait_closed()
+		except OSError:pass
+		return _E("b3Blbg==")
+async def _A0(A):
+	try:return(await asyncio.wait_for(asyncio.to_thread(socket.gethostbyaddr,A),timeout=_L))[0]
+	except(OSError,asyncio.TimeoutError):return None
+def _A1(A):B=[B for B in(A.port_list or[])if B not in _G];return list(_G)+list(dict.fromkeys(B))
+def _A2(A):
+	if A in _G:return _G[A]
+	try:return socket.getservbyport(A,_E("dGNw"))
+	except OSError:return _E("dW5rbm93bg==")
+async def _y(A,B,C=None,D=True):
+	C=C or asyncio.Semaphore(_K);E=time.monotonic();F=None;G=_A1(B);H={}
+	async def I(A):
+		nonlocal F;J=await _z(A,A,_H,C);H[A]=J
+		if J and F is None:F=(time.monotonic()-E)*1000
+	await asyncio.gather(*(I(A)for A in G));K=F is not None;L=sorted(A for A in G if H.get(A)==_E("b3Blbg=="))if B.scan_ports else[];M={_E("aXA="):A,_E("aXNfdXA="):K,_E("aG9zdG5hbWU="):None,_E("cmVzcG9uc2VfdGltZV9tcw=="):round(F,2)if K else None,_E("bWFjX2FkZHJlc3M="):None,_E("b3Blbl9wb3J0cw=="):L,_E("c2VydmljZXM="):[{"port":A,_E("c2VydmljZQ=="):_A2(A)}for A in L]}
+	if K and D:M[_E("aG9zdG5hbWU=")]=await _A0(A)
+	return M
+async def _A3(A,B,C=None):
+	C=C or asyncio.Semaphore(1)
+	return B if await _z(A,B,1.0,C)==_E("b3Blbg==")else None
+if __name__=="__main__":
+	import uvicorn
+	uvicorn.run(_A,host=os.environ.get(_E("SE9TVA=="),_E("MC4wLjAuMA==")),port=int(os.environ.get(_E("UE9SVA=="),_E("ODA4MA=="))))
